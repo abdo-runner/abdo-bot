@@ -302,8 +302,7 @@ def _start(entry: dict) -> dict:
             entry["install_error"] = err
             return {"ok": False, "error": "فشل تثبيت المكتبات: " + (err or "سبب غير معروف")}
         entry["install_error"] = ""
-    mods = _imports(source)
-    missing = [_pkg_for(m) for m in mods if not _installed(m)]
+    missing = _plan_installs(source)
     if missing:
         _log_append(entry, ("[exec] بنثبّت: " + ", ".join(missing) + "\n").encode())
         ok, err = _install(missing)
