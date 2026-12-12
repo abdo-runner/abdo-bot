@@ -23,6 +23,11 @@ import time
 import uuid
 from contextlib import suppress
 
+import http.cookiejar
+import urllib.error
+import urllib.parse
+import urllib.request
+
 from flask import Flask, abort, jsonify, request
 
 EXEC_KEY = os.environ.get("EXEC_KEY", "").strip()
@@ -75,9 +80,38 @@ PIP_ALIASES = {
     "cachetools": "cachetools",
 }
 
+BOT_URL = os.environ.get("BOT_URL", "").rstrip("/")
+
 app = Flask(__name__)
 _lock = threading.Lock()
 _scripts: dict[str, dict] = {}
+_restored = [False]
+
+from site_store import make_store  # noqa: E402
+
+store = make_store(BOT_URL, EXEC_KEY)
+
+
+def _restore() -> None:
+    """يرجّع السكربتات المحفوظة على الموقع بعد أي restart."""
+    with _lock:
+        if _restored[0]:
+            return
+        _restored[0] = True
+    try:
+        items = store.scripts()
+    except Exception:  # noqa: BLE001
+        items = []
+    for item in items:
+        name = item.get("name") or "script.py"
+        if any(e["name"] == name for e in _scripts.values()):
+            continue
+        src = store.source(item.get("id", ""))
+        if not src:
+            continue
+        entry = {"id": _new_id(), "name": name, "source": src, "log": b"",
+                 "proc": None, "uploaded_at": _now(), "restored": True}
+        _scripts[entry["id"]] = entry
 
 
 def _now() -> float:
@@ -377,6 +411,8 @@ def _entry(script_id: str) -> dict:
 
 @app.get("/healthz")
 def healthz():
+    with suppress(Exception):
+        _restore()
     return jsonify(ok=True, scripts=len(_scripts))
 
 
@@ -423,6 +459,8 @@ def upsert():
         note = "اتثبتت: " + ", ".join(missing)
     else:
         note = "كل المكتبات كانت موجودة"
+    with suppress(Exception):
+        store.upload(existing["name"], source)
     return jsonify(ok=True, script={"id": existing["id"], "name": existing["name"]},
                    installed=missing, note=note)
 
@@ -430,6 +468,7 @@ def upsert():
 @app.get("/scripts")
 def list_scripts():
     _auth()
+    _restore()
     out = []
     for e in sorted(_scripts.values(), key=lambda x: x.get("uploaded_at", 0), reverse=True):
         out.append({"id": e["id"], "name": e["name"], "state": _state(e),
