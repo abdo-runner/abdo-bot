@@ -143,6 +143,70 @@ def _pkg_for(mod: str) -> str:
     return PIP_ALIASES.get(mod, mod)
 
 
+def _installed_version(pkg: str) -> str | None:
+    from importlib import metadata
+
+    for name in (pkg, pkg.replace("-", "_"), pkg.replace("_", "-")):
+        try:
+            return metadata.version(name)
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+PTB_V13_HINTS = ("Updater(", "use_context=True", "ParseMode", "Filters.", "telegram.ext import Updater")
+PTB_V20_HINTS = ("Application.builder", "run_polling", "telegram.ext.Application")
+
+
+def _requirement_for(source: str, mod: str) -> str:
+    if mod == "telegram":
+        if any(h in source for h in PTB_V13_HINTS) and not any(h in source for h in PTB_V20_HINTS):
+            return "python-telegram-bot==13.15"
+        return "python-telegram-bot>=20"
+    return PIP_ALIASES.get(mod, mod)
+
+
+def _spec_satisfied(spec: str) -> bool:
+    import re as _re
+
+    m = _re.match(r"^([A-Za-z0-9_.\-]+)\s*(==|>=|<=|>|<)?\s*([0-9][0-9A-Za-z.\-]*)?$", spec.strip())
+    if not m:
+        return False
+    name, op, want = m.group(1), m.group(2), m.group(3)
+    have = _installed_version(name)
+    if have is None:
+        return False
+    if not op or not want:
+        return True
+
+    def _key(v: str):
+        return tuple(int(x) if x.isdigit() else 0 for x in _re.split(r"[.\-+]", v)[:3])
+
+    try:
+        if op == "==":
+            return _key(have) == _key(want)
+        if op == ">=":
+            return _key(have) >= _key(want)
+        if op == "<=":
+            return _key(have) <= _key(want)
+        if op == ">":
+            return _key(have) > _key(want)
+        if op == "<":
+            return _key(have) < _key(want)
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+def _plan_installs(source: str) -> list[str]:
+    specs: list[str] = []
+    for mod in _imports(source):
+        spec = _requirement_for(source, mod)
+        if not _spec_satisfied(spec):
+            specs.append(spec)
+    return specs
+
+
 def _installed(mod: str) -> bool:
     import importlib.util
 
@@ -173,11 +237,44 @@ def _workdir(entry: dict) -> str:
     return path
 
 
+def _autoheal(entry: dict, source: str) -> bool:
+    """لو الملف وقع بسبب import، جرّب النسخة المناسبة وأعد المحاولة."""
+    if entry.get("healed"):
+        return False
+    text = entry.get("log", b"").decode("utf-8", "replace")
+    if "ImportError" not in text and "ModuleNotFoundError" not in text:
+        return False
+    specs: list[str] = []
+    m2 = re.search(r"No module named '([A-Za-z0-9_.]+)'", text)
+    if m2:
+        specs.append(_requirement_for(source, m2.group(1).split(".")[0]))
+    m = re.search(r"cannot import name '([A-Za-z0-9_]+)' from '([A-Za-z0-9_.]+)'", text)
+    if m:
+        root = m.group(2).split(".")[0]
+        pkg = _pkg_for(root)
+        have = _installed_version(pkg) or ""
+        if root == "telegram" and not have.startswith("13"):
+            specs.append("python-telegram-bot==13.15")
+        elif root == "telegram" and have.startswith("13"):
+            specs.append("python-telegram-bot>=20")
+        else:
+            specs.append(pkg)
+    specs = list(dict.fromkeys(s for s in specs if s))
+    if not specs:
+        return False
+    entry["healed"] = True
+    _log_append(entry, ("[exec] محاولة إصلاح تلقائي: " + ", ".join(specs) + "\n").encode())
+    ok, err = _install(specs)
+    if not ok:
+        _log_append(entry, ("[exec] فشل الإصلاح التلقائي:\n" + err + "\n").encode())
+        return False
+    return True
+
+
 def _start(entry: dict) -> dict:
     source = entry["source"].decode("utf-8", "replace")
     if entry.get("install_error"):
-        mods = _imports(source)
-        missing = [_pkg_for(m) for m in mods if not _installed(m)]
+        missing = _plan_installs(source)
         ok, err = _install(missing)
         if not ok:
             entry["install_error"] = err
@@ -210,6 +307,17 @@ def _start(entry: dict) -> dict:
     )
     entry["proc"] = proc
     threading.Thread(target=_reader, args=(entry, proc.stdout), daemon=True).start()
+
+    def _watch() -> None:
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            return
+        if proc.returncode not in (0, None) and _autoheal(entry, source):
+            _log_append(entry, "[exec] بنعيد التشغيل بعد تثبيت النسخة المناسبة...\n".encode())
+            _start(entry)
+
+    threading.Thread(target=_watch, daemon=True).start()
     return {"ok": True, "state": "running", "pid": proc.pid, "installed": missing}
 
 
@@ -275,8 +383,7 @@ def upsert():
 
     # تثبيت المكتبات الناقصة وقت الرفع نفسه
     text = source.decode("utf-8", "replace")
-    mods = _imports(text)
-    missing = [_pkg_for(m) for m in mods if not _installed(m)]
+    missing = _plan_installs(text)
     note = ""
     if missing:
         _log_append(existing, ("[exec] بنثبّت: " + ", ".join(missing) + "\n").encode())
