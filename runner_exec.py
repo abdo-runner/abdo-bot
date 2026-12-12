@@ -199,9 +199,23 @@ def _spec_satisfied(spec: str) -> bool:
     return False
 
 
+def _stray_telegram() -> bool:
+    """حزمة اسمها telegram (غير python-telegram-bot) بتغطي على الموديول الصح."""
+    from importlib import metadata
+
+    try:
+        metadata.version("telegram")
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _plan_installs(source: str) -> list[str]:
     specs: list[str] = []
     for mod in _imports(source):
+        if mod == "telegram" and _stray_telegram():
+            specs.extend(_requirement_for(source, mod))
+            continue
         for spec in _requirement_for(source, mod):
             if not _spec_satisfied(spec):
                 specs.append(spec)
@@ -220,6 +234,11 @@ def _installed(mod: str) -> bool:
 def _install(pkgs: list[str]) -> tuple[bool, str]:
     if not pkgs:
         return True, ""
+    if any(p.startswith("python-telegram-bot") for p in pkgs) and _stray_telegram():
+        # نشيل الحزمة الغلط الأول عشان الموديول يبقى بتاع python-telegram-bot
+        with suppress(Exception):
+            subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "-q", "telegram"],
+                           capture_output=True, text=True, timeout=180)
     cmd = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
            "--no-input", "-q", *pkgs]
     try:
