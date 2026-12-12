@@ -69,8 +69,8 @@ PIP_ALIASES = {
     "aiohttp": "aiohttp",
     "httpx": "httpx",
     "requests": "requests",
-    "pkg_resources": "setuptools",
-    "setuptools": "setuptools",
+    "pkg_resources": "setuptools<81",
+    "setuptools": "setuptools<81",
     "apscheduler": "APScheduler",
     "cachetools": "cachetools",
 }
@@ -166,7 +166,7 @@ def _requirement_for(source: str, mod: str) -> list[str]:
     if mod == "telegram":
         if any(h in source for h in PTB_V13_HINTS) and not any(h in source for h in PTB_V20_HINTS):
             # v13 محتاج urllib3 < 2 وإلا الاستيراد بيفشل
-            return ["python-telegram-bot==13.15", "urllib3<2", "setuptools", "APScheduler"]
+            return ["python-telegram-bot==13.15", "urllib3<2", "setuptools<81", "APScheduler"]
         return ["python-telegram-bot>=20"]
     return [PIP_ALIASES.get(mod, mod)]
 
@@ -278,7 +278,7 @@ def _autoheal(entry: dict, source: str) -> bool:
         pkg = _pkg_for(root)
         have = _installed_version(pkg) or ""
         if root == "telegram" and not have.startswith("13"):
-            specs.extend(["python-telegram-bot==13.15", "urllib3<2", "setuptools", "APScheduler"])
+            specs.extend(["python-telegram-bot==13.15", "urllib3<2", "setuptools<81", "APScheduler"])
         elif root == "telegram" and have.startswith("13"):
             specs.append("python-telegram-bot>=20")
         elif root == "urllib3":
