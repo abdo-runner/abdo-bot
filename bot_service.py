@@ -23,6 +23,8 @@ import urllib.request
 from flask import Flask, abort, jsonify, request
 
 EXEC_URL = os.environ.get("EXEC_URL", "").rstrip("/")
+SITE_URL = os.environ.get("SITE_URL", "").rstrip("/")
+SITE_PASSWORD = os.environ.get("SITE_PASSWORD", "")
 EXEC_KEY = os.environ.get("EXEC_KEY", "")
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 OWNER_ID = int(os.environ.get("BOT_OWNER_ID", "0") or 0)
@@ -369,6 +371,14 @@ def webhook(secret: str):
 def index():
     return jsonify(ok=True, service="telegram-bot", exec_url=EXEC_URL,
                    has_token=bool(TOKEN), owner=OWNER_ID)
+
+
+@app.get("/internal/site")
+def internal_site():
+    """بيدي لخدمة التنفيذ بيانات الموقع عشان تحفظ السكربتات عليه (تخزين دائم)."""
+    if not EXEC_KEY or request.headers.get("X-Exec-Key") != EXEC_KEY:
+        abort(403)
+    return jsonify(site_url=SITE_URL, site_password=SITE_PASSWORD)
 
 
 @app.get("/healthz")
