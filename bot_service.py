@@ -224,7 +224,19 @@ def send_log(chat_id: int, sid: str) -> None:
     send(chat_id, head + "<pre>" + esc(text) + "</pre>")
 
 
+STATS = {"updates": 0, "owner_messages": 0}
+
+
 def handle_update(update: dict) -> None:
+    try:
+        msg = update.get("message") or {}
+        STATS["updates"] += 1
+        uid = (msg.get("from") or {}).get("id")
+        if uid == OWNER_ID:
+            STATS["owner_messages"] += 1
+    except Exception:
+        pass
+
     try:
         if "callback_query" in update:
             on_callback(update["callback_query"])
@@ -331,7 +343,8 @@ def webhook(secret: str):
 
 @app.get("/")
 def index():
-    return jsonify(ok=True, service="telegram-bot", site=SITE_URL, has_token=bool(TOKEN), owner=OWNER_ID)
+    return jsonify(ok=True, service="telegram-bot", site=SITE_URL, has_token=bool(TOKEN),
+                   has_site_pass=bool(SITE_PASSWORD), owner=OWNER_ID, stats=STATS)
 
 
 @app.get("/healthz")
