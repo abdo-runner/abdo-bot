@@ -175,6 +175,14 @@ def _workdir(entry: dict) -> str:
 
 def _start(entry: dict) -> dict:
     source = entry["source"].decode("utf-8", "replace")
+    if entry.get("install_error"):
+        mods = _imports(source)
+        missing = [_pkg_for(m) for m in mods if not _installed(m)]
+        ok, err = _install(missing)
+        if not ok:
+            entry["install_error"] = err
+            return {"ok": False, "error": "فشل تثبيت المكتبات: " + (err or "سبب غير معروف")}
+        entry["install_error"] = ""
     mods = _imports(source)
     missing = [_pkg_for(m) for m in mods if not _installed(m)]
     if missing:
@@ -263,7 +271,28 @@ def upsert():
         existing["source"] = source
         existing["uploaded_at"] = _now()
         existing["install_error"] = ""
-    return jsonify(ok=True, script={"id": existing["id"], "name": existing["name"]})
+        existing["log"] = b""
+
+    # تثبيت المكتبات الناقصة وقت الرفع نفسه
+    text = source.decode("utf-8", "replace")
+    mods = _imports(text)
+    missing = [_pkg_for(m) for m in mods if not _installed(m)]
+    note = ""
+    if missing:
+        _log_append(existing, ("[exec] بنثبّت: " + ", ".join(missing) + "\n").encode())
+        ok, err = _install(missing)
+        if not ok:
+            existing["install_error"] = err
+            _log_append(existing, ("[exec] فشل التثبيت:\n" + err + "\n").encode())
+            return jsonify(ok=False,
+                           error="الملف اترفع بس تثبيت المكتبات فشل: " + ", ".join(missing),
+                           detail=err[-600:],
+                           script={"id": existing["id"], "name": existing["name"]})
+        note = "اتثبتت: " + ", ".join(missing)
+    else:
+        note = "كل المكتبات كانت موجودة"
+    return jsonify(ok=True, script={"id": existing["id"], "name": existing["name"]},
+                   installed=missing, note=note)
 
 
 @app.get("/scripts")
