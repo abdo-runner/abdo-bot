@@ -158,12 +158,13 @@ PTB_V13_HINTS = ("Updater(", "use_context=True", "ParseMode", "Filters.", "teleg
 PTB_V20_HINTS = ("Application.builder", "run_polling", "telegram.ext.Application")
 
 
-def _requirement_for(source: str, mod: str) -> str:
+def _requirement_for(source: str, mod: str) -> list[str]:
     if mod == "telegram":
         if any(h in source for h in PTB_V13_HINTS) and not any(h in source for h in PTB_V20_HINTS):
-            return "python-telegram-bot==13.15"
-        return "python-telegram-bot>=20"
-    return PIP_ALIASES.get(mod, mod)
+            # v13 محتاج urllib3 < 2 وإلا الاستيراد بيفشل
+            return ["python-telegram-bot==13.15", "urllib3<2"]
+        return ["python-telegram-bot>=20"]
+    return [PIP_ALIASES.get(mod, mod)]
 
 
 def _spec_satisfied(spec: str) -> bool:
@@ -201,10 +202,10 @@ def _spec_satisfied(spec: str) -> bool:
 def _plan_installs(source: str) -> list[str]:
     specs: list[str] = []
     for mod in _imports(source):
-        spec = _requirement_for(source, mod)
-        if not _spec_satisfied(spec):
-            specs.append(spec)
-    return specs
+        for spec in _requirement_for(source, mod):
+            if not _spec_satisfied(spec):
+                specs.append(spec)
+    return list(dict.fromkeys(specs))
 
 
 def _installed(mod: str) -> bool:
@@ -247,16 +248,18 @@ def _autoheal(entry: dict, source: str) -> bool:
     specs: list[str] = []
     m2 = re.search(r"No module named '([A-Za-z0-9_.]+)'", text)
     if m2:
-        specs.append(_requirement_for(source, m2.group(1).split(".")[0]))
+        specs.extend(_requirement_for(source, m2.group(1).split(".")[0]))
     m = re.search(r"cannot import name '([A-Za-z0-9_]+)' from '([A-Za-z0-9_.]+)'", text)
     if m:
         root = m.group(2).split(".")[0]
         pkg = _pkg_for(root)
         have = _installed_version(pkg) or ""
         if root == "telegram" and not have.startswith("13"):
-            specs.append("python-telegram-bot==13.15")
+            specs.extend(["python-telegram-bot==13.15", "urllib3<2"])
         elif root == "telegram" and have.startswith("13"):
             specs.append("python-telegram-bot>=20")
+        elif root == "urllib3":
+            specs.append("urllib3<2")
         else:
             specs.append(pkg)
     specs = list(dict.fromkeys(s for s in specs if s))
