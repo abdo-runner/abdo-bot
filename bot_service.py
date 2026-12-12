@@ -1,242 +1,211 @@
-"""
-خدمة بوت تليجرام — تشتغل على استضافة ليها اتصال بالإنترنت، وبتكلّم API الموقع
-على PythonAnywhere (بنفس كلمة سر الموقع). مفيش مخزن منفصل: كل حاجة على الموقع.
+"""بوت تليجرام لرفع وتشغيل سكربتات بايثون — التشغيل على خدمة Render (runner-exec).
 
-الإعداد (متغيّرات بيئة):
-    SITE_URL          رابط الموقع، مثال https://abdomahmoud.pythonanywhere.com
-    SITE_PASSWORD     كلمة سر الموقع (البوت بيعمل بيها تسجيل دخول)
+البوت واجهة بس: بيرفع الملف لخدمة التنفيذ، وهي بتثبّت المكتبات الناقصة وقت الرفع،
+وبتشغّل وتوقف وترجّع اللوج. التخزين والتنفيذ كله على Render عشان النت شغال هناك.
+
+متغيّرات البيئة:
+    EXEC_URL            رابط خدمة التنفيذ (إلزامي)
+    EXEC_KEY            السر المشترك مع خدمة التنفيذ (إلزامي)
     TELEGRAM_BOT_TOKEN  توكن البوت
-    BOT_OWNER_ID      آيدي تليجرام المسموح له
-    BOT_WEBHOOK_SECRET  كلمة سر مسار الـwebhook
-    PORT              افتراضي 7860
+    BOT_OWNER_ID        آيدي تليجرام المسموح له
+    BOT_WEBHOOK_SECRET  سر مسار الويبهوك
+    PORT                افتراضي 7860
 """
 
 from __future__ import annotations
 
-import http.cookiejar
 import json
-import mimetypes
 import os
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
 
 from flask import Flask, abort, jsonify, request
 
-SITE_URL = os.environ.get("SITE_URL", "").rstrip("/")
-SITE_PASSWORD = os.environ.get("SITE_PASSWORD", "")
+EXEC_URL = os.environ.get("EXEC_URL", "").rstrip("/")
+EXEC_KEY = os.environ.get("EXEC_KEY", "")
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 OWNER_ID = int(os.environ.get("BOT_OWNER_ID", "0") or 0)
 WEBHOOK_SECRET = os.environ.get("BOT_WEBHOOK_SECRET", "")
 API_BASE = os.environ.get("TELEGRAM_API_BASE", "https://api.telegram.org").rstrip("/")
+LOG_CHUNK = 3500
 
 app = Flask(__name__)
 
-STATE_AR = {
-    "running": "🟢 شغال",
-    "stopped": "⏸️ واقف",
-    "done": "✅ خلص",
-    "error": "🔴 وقف بخطأ",
-    "idle": "⚪️ متوقف",
-}
 
-
-# ------------------------------------------------------------------ تليجرام
+# ------------------------------------------------------------------ telegram
 def tg(method: str, **payload) -> dict:
-    if not TOKEN:
-        return {"ok": False, "description": "مفيش توكن"}
-    req = urllib.request.Request(
-        f"{API_BASE}/bot{TOKEN}/{method}",
-        data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json"},
-    )
+    url = f"{API_BASE}/bot{TOKEN}/{method}"
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            return json.loads(resp.read().decode())
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return json.loads(resp.read().decode() or "{}")
+    except urllib.error.HTTPError as exc:
+        try:
+            return json.loads(exc.read().decode())
+        except Exception:  # noqa: BLE001
+            return {"ok": False, "description": f"HTTP {exc.code}"}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "description": f"{type(exc).__name__}: {exc}"}
 
 
 def tg_send_document(chat_id: int, filename: str, data: bytes) -> dict:
-    boundary = "----bot" + uuid.uuid4().hex
-    body = b"".join([
-        f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat_id}\r\n".encode(),
-        (
-            f"--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{filename}\"\r\n"
-            f"Content-Type: {mimetypes.guess_type(filename)[0] or 'application/octet-stream'}\r\n\r\n"
-        ).encode(),
-        data,
-        f"\r\n--{boundary}--\r\n".encode(),
-    ])
+    boundary = "----abdobotboundary"
+    parts = []
+    parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat_id}\r\n".encode())
+    parts.append(
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{filename}\"\r\n"
+        f"Content-Type: application/octet-stream\r\n\r\n".encode() + data + b"\r\n"
+    )
+    parts.append(f"--{boundary}--\r\n".encode())
+    body = b"".join(parts)
     req = urllib.request.Request(
-        f"{API_BASE}/bot{TOKEN}/sendDocument",
-        data=body,
+        f"{API_BASE}/bot{TOKEN}/sendDocument", data=body,
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
     )
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
-            return json.loads(resp.read().decode())
+            return json.loads(resp.read().decode() or "{}")
     except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "description": f"{type(exc).__name__}: {exc}"}
+        return {"ok": False, "description": str(exc)}
 
 
 def send(chat_id: int, text: str, keyboard: list | None = None) -> dict:
-    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML",
+               "disable_web_page_preview": True}
     if keyboard:
         payload["reply_markup"] = {"inline_keyboard": keyboard}
     return tg("sendMessage", **payload)
 
 
 def edit(chat_id: int, message_id: int, text: str, keyboard: list | None = None) -> dict:
-    payload = {"chat_id": chat_id, "message_id": message_id, "text": text, "parse_mode": "HTML"}
+    payload = {"chat_id": chat_id, "message_id": message_id, "text": text,
+               "parse_mode": "HTML", "disable_web_page_preview": True}
     if keyboard:
         payload["reply_markup"] = {"inline_keyboard": keyboard}
     return tg("editMessageText", **payload)
 
 
-# ------------------------------------------------------------------ الموقع
-class Site:
-    """عميل صغير لـAPI الموقع، بيسجّل دخول بكلمة السر ويحتفظ بالجلسة."""
+def answer(cb_id: str, text: str = "") -> None:
+    tg("answerCallbackQuery", callback_query_id=cb_id, text=text[:180])
 
-    def __init__(self) -> None:
-        self.jar = http.cookiejar.CookieJar()
-        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
-        self.logged_in = False
 
-    def login(self) -> bool:
-        data = urllib.parse.urlencode({"password": SITE_PASSWORD}).encode()
-        req = urllib.request.Request(f"{SITE_URL}/login", data=data)
-        try:
-            with self.opener.open(req, timeout=30) as resp:
-                resp.read()
-            self.logged_in = True
-            return True
-        except Exception:  # noqa: BLE001
-            self.logged_in = False
-            return False
+# ------------------------------------------------------------------ executor
+class Exec:
+    """عميل خدمة التنفيذ على Render."""
 
-    def _json(self, path: str, payload: dict | None = None) -> dict:
-        if not self.logged_in and not self.login():
-            return {"ok": False, "error": "مش قادر أدخل على الموقع بكلمة السر."}
+    def __init__(self, base: str, key: str) -> None:
+        self.base = base.rstrip("/")
+        self.key = key
+
+    def _call(self, method: str, path: str, payload: dict | None = None) -> dict:
+        if not self.base:
+            return {"ok": False, "error": "خدمة التنفيذ مش مضبوطة (EXEC_URL فاضي)"}
+        url = f"{self.base}{path}"
         data = json.dumps(payload).encode() if payload is not None else None
-        req = urllib.request.Request(
-            f"{SITE_URL}{path}", data=data, headers={"Content-Type": "application/json"}
-        )
+        req = urllib.request.Request(url, data=data, method=method, headers={
+            "X-Exec-Key": self.key, "Content-Type": "application/json"})
         try:
-            with self.opener.open(req, timeout=45) as resp:
-                return json.loads(resp.read().decode())
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                return json.loads(resp.read().decode() or "{}")
         except urllib.error.HTTPError as exc:
-            if exc.code == 401:
-                self.logged_in = False
-                if self.login():
-                    return self._json(path, payload)
-            return {"ok": False, "error": f"الموقع رجّع {exc.code}"}
+            try:
+                return json.loads(exc.read().decode())
+            except Exception:  # noqa: BLE001
+                return {"ok": False, "error": f"خدمة التنفيذ رجّعت HTTP {exc.code}"}
         except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "error": f"{type(exc).__name__}"}
+            return {"ok": False, "error": f"مش قادر أوصل لخدمة التنفيذ: {type(exc).__name__}"}
 
-    def scripts(self) -> list:
-        return self._json("/api/scripts").get("scripts", [])
+    def health(self) -> dict:
+        return self._call("GET", "/healthz")
 
-    def upload(self, filename: str, data: bytes) -> dict:
-        boundary = "----site" + uuid.uuid4().hex
-        body = b"".join([
-            (
-                f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n"
-                f"Content-Type: text/x-python\r\n\r\n"
-            ).encode(),
-            data,
-            f"\r\n--{boundary}--\r\n".encode(),
-        ])
-        if not self.logged_in and not self.login():
-            return {"ok": False, "error": "مش قادر أدخل على الموقع."}
-        req = urllib.request.Request(
-            f"{SITE_URL}/api/scripts", data=body,
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-        )
-        try:
-            with self.opener.open(req, timeout=60) as resp:
-                return json.loads(resp.read().decode())
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "error": f"{type(exc).__name__}"}
+    def upload(self, name: str, data: bytes) -> dict:
+        import base64
+
+        return self._call("POST", "/scripts", {"name": name,
+                                               "source_b64": base64.b64encode(data).decode()})
+
+    def scripts(self) -> dict:
+        return self._call("GET", "/scripts")
 
     def run(self, sid: str) -> dict:
-        return self._json(f"/api/scripts/{sid}/run", {})
+        return self._call("POST", f"/scripts/{sid}/run")
 
     def stop(self, sid: str) -> dict:
-        return self._json(f"/api/scripts/{sid}/stop", {})
+        return self._call("POST", f"/scripts/{sid}/stop")
 
     def log(self, sid: str, offset: int = 0) -> dict:
-        return self._json(f"/api/scripts/{sid}/log?offset={offset}")
+        return self._call("GET", f"/scripts/{sid}/log?offset={offset}")
 
-    def source(self, sid: str) -> bytes:
-        if not self.logged_in and not self.login():
-            return b""
-        try:
-            with self.opener.open(f"{SITE_URL}/api/scripts/{sid}/source", timeout=45) as resp:
-                return resp.read()
-        except Exception:  # noqa: BLE001
-            return b""
+    def delete(self, sid: str) -> dict:
+        return self._call("DELETE", f"/scripts/{sid}")
+
+    def source(self, sid: str) -> dict:
+        return self._call("GET", f"/scripts/{sid}/source")
 
 
-site = Site()
+exec_service = Exec(EXEC_URL, EXEC_KEY)
 
-
-# ------------------------------------------------------------------ واجهة البوت
-def scripts_text(limit: int = 8):
-    items = site.scripts()[:limit]
-    if not items:
-        return ("مفيش سكربتات لسه.\nابعتلي ملف <code>.py</code> وأنا أحفظه على الموقع.",
-                [[{"text": "🔄 تحديث", "callback_data": "list"}]])
-    lines = [f"<b>السكربتات ({len(items)})</b>", ""]
-    rows = []
-    for s in items:
-        lines.append(f"• <code>{s['name']}</code> — {STATE_AR.get(s['state'], s['state'])}")
-        rows.append([
-            {"text": f"▶️ {s['name'][:16]}", "callback_data": f"run:{s['id']}"},
-            {"text": "⏹ إيقاف", "callback_data": f"stop:{s['id']}"},
-            {"text": "📜 لوج", "callback_data": f"log:{s['id']}"},
-            {"text": "📥 تحميل", "callback_data": f"dl:{s['id']}"},
-        ])
-    rows.append([{"text": "🔄 تحديث", "callback_data": "list"}])
-    return ("\n".join(lines), rows)
-
-
-def find_script(sid: str) -> dict | None:
-    for s in site.scripts():
-        if s["id"] == sid:
-            return s
-    return None
+STATE_LABEL = {"running": "🟢 شغال", "stopped": "⏹️ واقف", "finished": "✅ خلص",
+               "idle": "⚪️ متوقف مؤقتًا"}
 
 
 def esc(text: str) -> str:
-    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return (text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def scripts_text(limit: int = 8):
+    res = exec_service.scripts()
+    if not res.get("ok"):
+        return ("مش قادر أجيب قائمة السكربتات.\n" + esc(res.get("error", "")),
+                [[{"text": "🔄 تحديث", "callback_data": "list"}]])
+    items = res.get("scripts") or []
+    if not items:
+        return ("مفيش سكربتات لسه.\nابعتلي ملف <code>.py</code> وأنا أرفعه وأشغّله.",
+                [[{"text": "🔄 تحديث", "callback_data": "list"}]])
+    lines = ["<b>السكربتات</b>"]
+    rows = []
+    for item in items[:limit]:
+        state = STATE_LABEL.get(item.get("state"), item.get("state", "?"))
+        lines.append(f"• <code>{esc(item['name'])}</code> — {state}")
+        rows.append([
+            {"text": f"▶️ {item['name'][:18]}", "callback_data": f"run:{item['id']}"},
+            {"text": "⏹️ إيقاف", "callback_data": f"stop:{item['id']}"},
+        ])
+        rows.append([
+            {"text": "📜 لوج", "callback_data": f"log:{item['id']}"},
+            {"text": "⬇️ الملف", "callback_data": f"dl:{item['id']}"},
+            {"text": "🗑️ حذف", "callback_data": f"del:{item['id']}"},
+        ])
+    rows.append([{"text": "🔄 تحديث", "callback_data": "list"}])
+    return "\n".join(lines), rows
+
+
+def find_script(sid: str) -> dict | None:
+    res = exec_service.scripts()
+    for item in res.get("scripts") or []:
+        if item["id"] == sid:
+            return item
+    return None
 
 
 def send_log(chat_id: int, sid: str) -> None:
-    script = find_script(sid)
-    if not script:
-        send(chat_id, "السكربت مش موجود.")
+    res = exec_service.log(sid, 0)
+    if not res.get("ok"):
+        send(chat_id, "مش قادر أجيب اللوج.\n" + esc(res.get("error", "")))
         return
-    data = site.log(sid, 0)
-    text = (data.get("text") or "")[-3500:] or "(اللوج فاضي)"
-    head = f"<b>{script['name']}</b> — {STATE_AR.get(data.get('state'), data.get('state'))}\n"
-    send(chat_id, head + "<pre>" + esc(text) + "</pre>")
+    body = res.get("log") or "(اللوج فاضي)"
+    if len(body) > LOG_CHUNK:
+        body = "…" + body[-LOG_CHUNK:]
+    state = STATE_LABEL.get(res.get("state"), res.get("state"))
+    send(chat_id, f"<b>اللوج</b> — {state}\n<pre>{esc(body)}</pre>",
+         [[{"text": "🔄 تحديث اللوج", "callback_data": f"log:{sid}"},
+           {"text": "⏹️ إيقاف", "callback_data": f"stop:{sid}"}]])
 
 
-STATS = {"updates": 0, "owner_messages": 0}
-
-
+# ------------------------------------------------------------------ updates
 def handle_update(update: dict) -> None:
-    try:
-        msg = update.get("message") or {}
-        STATS["updates"] += 1
-        uid = (msg.get("from") or {}).get("id")
-        if uid == OWNER_ID:
-            STATS["owner_messages"] += 1
-    except Exception:
-        pass
-
     try:
         if "callback_query" in update:
             on_callback(update["callback_query"])
@@ -256,8 +225,10 @@ def on_message(msg: dict) -> None:
         on_document(chat_id, msg["document"])
         return
     text = (msg.get("text") or "").strip()
-    if text in ("/start", "/help"):
-        send(chat_id, "<b>لوحة التشغيل</b>\nابعتلي ملف <code>.py</code> عشان أرفعه على الموقع، أو اختار من تحت.",
+    if text in ("/start", "/help", "/menu"):
+        send(chat_id,
+             "<b>لوحة التشغيل</b>\nابعتلي ملف <code>.py</code> عشان أرفعه وأثبّت مكتباته وأشغّله، "
+             "أو اختار من تحت.",
              [[{"text": "📂 السكربتات", "callback_data": "list"}]])
         return
     if text.startswith("/list"):
@@ -281,55 +252,108 @@ def on_document(chat_id: int, doc: dict) -> None:
         return
     got = tg("getFile", file_id=doc["file_id"])
     if not got.get("ok"):
-        send(chat_id, f"مش قادر أنزّل الملف من تليجرام: {got.get('description')}")
+        send(chat_id, "مش قادر أنزّل الملف من تليجرام: " + esc(got.get("description", "")))
         return
     url = f"{API_BASE}/file/bot{TOKEN}/{got['result']['file_path']}"
     try:
-        with urllib.request.urlopen(url, timeout=60) as resp:
+        with urllib.request.urlopen(url, timeout=90) as resp:
             data = resp.read()
     except Exception as exc:  # noqa: BLE001
         send(chat_id, f"فشل تنزيل الملف: {type(exc).__name__}")
         return
-    saved = site.upload(name, data)
+    send(chat_id, f"بنرفع <code>{esc(name)}</code> وبنثبّت مكتباته…")
+    saved = exec_service.upload(name, data)
     if not saved.get("ok"):
-        send(chat_id, f"الموقع رفض الملف: {saved.get('error')}")
+        send(chat_id, "❌ " + esc(saved.get("error", "الرفع فشل")) +
+             (("\n<pre>" + esc(saved.get("detail", "")) + "</pre>") if saved.get("detail") else ""))
         return
     script = saved["script"]
-    send(chat_id, f"تم رفع <code>{script['name']}</code> على الموقع ({len(data)} بايت).",
-         [[{"text": "▶️ تشغيل", "callback_data": f"run:{script['id']}"},
+    note = saved.get("note") or ""
+    ran = exec_service.run(script["id"])
+    if not ran.get("ok"):
+        send(chat_id, f"اترفع <code>{esc(script['name'])}</code> بس التشغيل فشل:\n" +
+             esc(ran.get("error", "")))
+        return
+    send(chat_id,
+         f"✅ اترفع <code>{esc(script['name'])}</code> ({len(data)} بايت)\n"
+         f"📦 {esc(note)}\n▶️ اشتغل — {STATE_LABEL.get(ran.get('state'), ran.get('state'))}",
+         [[{"text": "📜 اللوج", "callback_data": f"log:{script['id']}"},
+           {"text": "⏹️ إيقاف", "callback_data": f"stop:{script['id']}"},
            {"text": "📂 القائمة", "callback_data": "list"}]])
 
 
 def on_callback(cb: dict) -> None:
+    data = cb.get("data") or ""
+    cb_id = cb["id"]
     chat_id = cb["message"]["chat"]["id"]
     message_id = cb["message"]["message_id"]
     uid = cb.get("from", {}).get("id", 0)
-    tg("answerCallbackQuery", callback_query_id=cb["id"])
     if uid != OWNER_ID:
-        send(chat_id, f"البوت ده خاص.\nالآيدي بتاعك: <code>{uid}</code>")
+        answer(cb_id, "البوت ده خاص.")
         return
-    action, _, sid = (cb.get("data") or "").partition(":")
-    if action == "list" or not action:
+    action, _, sid = data.partition(":")
+
+    if action == "list":
         body, kb = scripts_text()
         edit(chat_id, message_id, body, kb)
+        answer(cb_id)
         return
+
     if action == "run":
-        res = site.run(sid)
-        send(chat_id, f"▶️ شغّلت <code>{sid}</code>." if res.get("ok") else f"مش قادر أشغّله: {res.get('error')}",
-             [[{"text": "📜 لوج", "callback_data": f"log:{sid}"},
-               {"text": "⏹ إيقاف", "callback_data": f"stop:{sid}"}]])
-    elif action == "stop":
-        res = site.stop(sid)
-        send(chat_id, "⏹ وقفت السكربت." if res.get("ok") else f"الإيقاف فشل: {res.get('error')}")
-    elif action == "log":
-        send_log(chat_id, sid)
-    elif action == "dl":
-        script = find_script(sid)
-        data = site.source(sid)
-        if not data:
-            send(chat_id, "مش قادر أجيب الملف من الموقع.")
+        res = exec_service.run(sid)
+        answer(cb_id, "شغّلت" if res.get("ok") else "فشل التشغيل")
+        if not res.get("ok"):
+            send(chat_id, "❌ " + esc(res.get("error", "")))
             return
-        tg_send_document(chat_id, script["name"] if script else "script.py", data)
+        send(chat_id, "▶️ شغال دلوقتي.",
+             [[{"text": "📜 اللوج", "callback_data": f"log:{sid}"},
+               {"text": "⏹️ إيقاف", "callback_data": f"stop:{sid}"}]])
+        return
+
+    if action == "stop":
+        res = exec_service.stop(sid)
+        answer(cb_id, "وقفت" if res.get("ok") else "فشل الإيقاف")
+        if res.get("ok"):
+            send(chat_id, f"⏹️ وقفت. (exit {res.get('exit_code')})")
+        else:
+            send(chat_id, "❌ " + esc(res.get("error", "")))
+        return
+
+    if action == "log":
+        answer(cb_id)
+        send_log(chat_id, sid)
+        return
+
+    if action == "dl":
+        res = exec_service.source(sid)
+        if not res.get("ok"):
+            answer(cb_id, "مش قادر أجيب الملف")
+            return
+        import base64
+
+        raw = base64.b64decode(res.get("source_b64") or "")
+        tg_send_document(chat_id, res.get("name") or "script.py", raw)
+        answer(cb_id, "بعتّ الملف")
+        return
+
+    if action == "del":
+        script = find_script(sid)
+        name = script["name"] if script else sid
+        edit(chat_id, message_id,
+             f"متأكد إنك عايز تحذف <code>{esc(name)}</code>؟",
+             [[{"text": "🗑️ أيوه احذف", "callback_data": f"delyes:{sid}"},
+               {"text": "↩️ رجوع", "callback_data": "list"}]])
+        answer(cb_id)
+        return
+
+    if action == "delyes":
+        res = exec_service.delete(sid)
+        answer(cb_id, "اتحذف" if res.get("ok") else "فشل الحذف")
+        body, kb = scripts_text()
+        edit(chat_id, message_id, ("🗑️ اتحذف.\n\n" if res.get("ok") else "❌ فشل الحذف.\n\n") + body, kb)
+        return
+
+    answer(cb_id, "مش معروف")
 
 
 # ------------------------------------------------------------------ routes
@@ -343,8 +367,8 @@ def webhook(secret: str):
 
 @app.get("/")
 def index():
-    return jsonify(ok=True, service="telegram-bot", site=SITE_URL, has_token=bool(TOKEN),
-                   has_site_pass=bool(SITE_PASSWORD), owner=OWNER_ID, stats=STATS)
+    return jsonify(ok=True, service="telegram-bot", exec_url=EXEC_URL,
+                   has_token=bool(TOKEN), owner=OWNER_ID)
 
 
 @app.get("/healthz")
@@ -354,7 +378,6 @@ def healthz():
 
 @app.post("/setup/webhook")
 def setup_webhook():
-    """يسجّل الـwebhook على رابط الخدمة نفسها."""
     base = os.environ.get("PUBLIC_URL") or request.host_url.rstrip("/")
     if request.headers.get("X-Setup-Key") != WEBHOOK_SECRET:
         abort(403)
@@ -368,7 +391,9 @@ def setup_webhook():
 def setup_info():
     if request.headers.get("X-Setup-Key") != WEBHOOK_SECRET:
         abort(403)
-    return jsonify(me=tg("getMe"), webhook=tg("getWebhookInfo"), site_login=site.login())
+    return jsonify(me=tg("getMe"), webhook=tg("getWebhookInfo"),
+                   exec_health=exec_service.health(),
+                   scripts=exec_service.scripts())
 
 
 if __name__ == "__main__":
