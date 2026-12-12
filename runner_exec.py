@@ -1,0 +1,325 @@
+"""خدمة تنفيذ السكربتات — تشتغل على Render (فيها إنترنت).
+
+البوت (@skdiruhbot) بيكلّمها بدل PythonAnywhere عشان أي ملف .py يرفعه عبدو
+يتنفّذ هنا: تثبيت المكتبات الناقصة تلقائيًا من الـimports، تشغيل، لوج حي، إيقاف، حذف.
+
+المتغيرات:
+    EXEC_KEY    سر مشترك بين البوت والخدمة (إلزامي)
+    MAX_SCRIPTS عدد السكربتات المحفوظة (افتراضي 20)
+    LOG_LIMIT   أقصى حجم لوج لكل سكربت بالبايت (افتراضي 200000)
+"""
+
+from __future__ import annotations
+
+import ast
+import base64
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from contextlib import suppress
+
+from flask import Flask, abort, jsonify, request
+
+EXEC_KEY = os.environ.get("EXEC_KEY", "").strip()
+MAX_SCRIPTS = int(os.environ.get("MAX_SCRIPTS", "20"))
+LOG_LIMIT = int(os.environ.get("LOG_LIMIT", "200000"))
+WORK_ROOT = os.environ.get("WORK_ROOT", "/tmp/scripts")
+
+# import name -> pip package (الشائع بس؛ الباقي بيجرب بنفس الاسم)
+PIP_ALIASES = {
+    "telebot": "pyTelegramBotAPI",
+    "dotenv": "python-dotenv",
+    "PIL": "Pillow",
+    "cv2": "opencv-python",
+    "yaml": "PyYAML",
+    "bs4": "beautifulsoup4",
+    "sklearn": "scikit-learn",
+    "telethon": "Telethon",
+    "dateutil": "python-dateutil",
+    "Crypto": "pycryptodome",
+    "jwt": "PyJWT",
+    "OpenSSL": "pyOpenSSL",
+    "google": "google-api-python-client",
+    "pydub": "pydub",
+    "moviepy": "moviepy",
+    "psutil": "psutil",
+    "redis": "redis",
+    "pymongo": "pymongo",
+    "psycopg2": "psycopg2-binary",
+    "MySQLdb": "mysqlclient",
+    "serial": "pyserial",
+    "magic": "python-magic",
+    "docx": "python-docx",
+    "pptx": "python-pptx",
+    "fitz": "PyMuPDF",
+    "qrcode": "qrcode",
+    "gtts": "gTTS",
+    "speech_recognition": "SpeechRecognition",
+    "pytz": "pytz",
+    "tzlocal": "tzlocal",
+    "flask": "Flask",
+    "django": "Django",
+    "fastapi": "fastapi",
+    "uvicorn": "uvicorn",
+    "aiohttp": "aiohttp",
+    "httpx": "httpx",
+    "requests": "requests",
+}
+
+app = Flask(__name__)
+_lock = threading.Lock()
+_scripts: dict[str, dict] = {}
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _safe_name(name: str) -> str:
+    name = os.path.basename(name or "script.py")
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", name)
+    return name if name.endswith(".py") else name + ".py"
+
+
+def _new_id() -> str:
+    return uuid.uuid4().hex[:10]
+
+
+def _log_append(entry: dict, chunk: bytes) -> None:
+    if not chunk:
+        return
+    with _lock:
+        buf = entry["log"] + chunk
+        if len(buf) > LOG_LIMIT:
+            buf = buf[-LOG_LIMIT:]
+        entry["log"] = buf
+
+
+def _reader(entry: dict, stream) -> None:
+    try:
+        for line in iter(stream.readline, b""):
+            _log_append(entry, line)
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        with suppress(Exception):
+            stream.close()
+
+
+def _state(entry: dict) -> str:
+    proc = entry.get("proc")
+    if proc is None:
+        return "stopped" if entry.get("started_at") else "idle"
+    code = proc.poll()
+    if code is None:
+        return "running"
+    entry["exit_code"] = code
+    return "stopped" if entry.get("stopped_by_user") else "finished"
+
+
+def _imports(source: str) -> list[str]:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    mods: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mods.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0 and node.module:
+                mods.add(node.module.split(".")[0])
+    std = set(getattr(sys, "stdlib_module_names", ()))
+    return sorted(m for m in mods if m and m not in std and m != "__future__")
+
+
+def _pkg_for(mod: str) -> str:
+    return PIP_ALIASES.get(mod, mod)
+
+
+def _installed(mod: str) -> bool:
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec(mod) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _install(pkgs: list[str]) -> tuple[bool, str]:
+    if not pkgs:
+        return True, ""
+    cmd = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
+           "--no-input", "-q", *pkgs]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=420)
+    except subprocess.TimeoutExpired:
+        return False, "تثبيت المكتبات خد أكتر من ٧ دقايق واتلغى."
+    if res.returncode == 0:
+        return True, ""
+    tail = (res.stderr or res.stdout or "").strip().splitlines()[-6:]
+    return False, "\n".join(tail)
+
+
+def _workdir(entry: dict) -> str:
+    path = os.path.join(WORK_ROOT, entry["id"])
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _start(entry: dict) -> dict:
+    source = entry["source"].decode("utf-8", "replace")
+    mods = _imports(source)
+    missing = [_pkg_for(m) for m in mods if not _installed(m)]
+    if missing:
+        _log_append(entry, ("[exec] بنثبّت: " + ", ".join(missing) + "\n").encode())
+        ok, err = _install(missing)
+        if not ok:
+            entry["install_error"] = err
+            _log_append(entry, ("[exec] فشل تثبيت المكتبات:\n" + err + "\n").encode())
+            return {"ok": False, "error": "فشل تثبيت المكتبات: " + (err or "سبب غير معروف"),
+                    "missing": missing}
+    wd = _workdir(entry)
+    script_path = os.path.join(wd, entry["name"])
+    with open(script_path, "w", encoding="utf-8") as fh:
+        fh.write(source)
+    env = dict(os.environ)
+    env.update({"PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1"})
+    entry["log"] = b""
+    entry["stopped_by_user"] = False
+    entry["exit_code"] = None
+    entry["started_at"] = _now()
+    proc = subprocess.Popen(
+        [sys.executable, "-u", script_path],
+        cwd=wd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    entry["proc"] = proc
+    threading.Thread(target=_reader, args=(entry, proc.stdout), daemon=True).start()
+    return {"ok": True, "state": "running", "pid": proc.pid, "installed": missing}
+
+
+def _stop(entry: dict) -> dict:
+    proc = entry.get("proc")
+    if proc is None or proc.poll() is not None:
+        return {"ok": True, "state": _state(entry)}
+    entry["stopped_by_user"] = True
+    with suppress(Exception):
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    for _ in range(30):
+        if proc.poll() is not None:
+            break
+        time.sleep(0.1)
+    else:
+        with suppress(Exception):
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    return {"ok": True, "state": "stopped", "exit_code": proc.poll()}
+
+
+def _auth() -> None:
+    if not EXEC_KEY or request.headers.get("X-Exec-Key") != EXEC_KEY:
+        abort(403)
+
+
+def _entry(script_id: str) -> dict:
+    entry = _scripts.get(script_id)
+    if not entry:
+        abort(404)
+    return entry
+
+
+@app.get("/healthz")
+def healthz():
+    return jsonify(ok=True, scripts=len(_scripts))
+
+
+@app.post("/scripts")
+def upsert():
+    _auth()
+    data = request.get_json(force=True, silent=True) or {}
+    name = _safe_name(data.get("name") or "script.py")
+    raw = data.get("source_b64")
+    if not raw:
+        return jsonify(ok=False, error="مفيش محتوى للملف"), 400
+    try:
+        source = base64.b64decode(raw)
+    except Exception:  # noqa: BLE001
+        return jsonify(ok=False, error="الملف مش مقروء"), 400
+    with _lock:
+        existing = next((e for e in _scripts.values() if e["name"] == name), None)
+        if existing is None:
+            if len(_scripts) >= MAX_SCRIPTS:
+                return jsonify(ok=False, error=f"وصلنا الحد ({MAX_SCRIPTS} سكربت). احذف واحد الأول."), 400
+            existing = {"id": _new_id(), "name": name, "log": b"", "proc": None}
+            _scripts[existing["id"]] = existing
+        else:
+            _stop(existing)
+        existing["source"] = source
+        existing["uploaded_at"] = _now()
+        existing["install_error"] = ""
+    return jsonify(ok=True, script={"id": existing["id"], "name": existing["name"]})
+
+
+@app.get("/scripts")
+def list_scripts():
+    _auth()
+    out = []
+    for e in sorted(_scripts.values(), key=lambda x: x.get("uploaded_at", 0), reverse=True):
+        out.append({"id": e["id"], "name": e["name"], "state": _state(e),
+                    "exit_code": e.get("exit_code"), "started_at": e.get("started_at")})
+    return jsonify(ok=True, scripts=out)
+
+
+@app.delete("/scripts/<script_id>")
+def delete(script_id: str):
+    _auth()
+    entry = _entry(script_id)
+    _stop(entry)
+    with _lock:
+        _scripts.pop(script_id, None)
+    return jsonify(ok=True)
+
+
+@app.post("/scripts/<script_id>/run")
+def run(script_id: str):
+    _auth()
+    entry = _entry(script_id)
+    if _state(entry) == "running":
+        return jsonify(ok=True, state="running", note="شغال أصلًا")
+    return jsonify(_start(entry))
+
+
+@app.post("/scripts/<script_id>/stop")
+def stop(script_id: str):
+    _auth()
+    return jsonify(_stop(_entry(script_id)))
+
+
+@app.get("/scripts/<script_id>/log")
+def log(script_id: str):
+    _auth()
+    entry = _entry(script_id)
+    offset = int(request.args.get("offset", "0"))
+    with _lock:
+        buf = entry["log"]
+    chunk = buf[offset:]
+    return jsonify(ok=True, log=chunk.decode("utf-8", "replace"), offset=len(buf),
+                   state=_state(entry), exit_code=entry.get("exit_code"))
+
+
+@app.get("/scripts/<script_id>/source")
+def source(script_id: str):
+    _auth()
+    entry = _entry(script_id)
+    return jsonify(ok=True, name=entry["name"],
+                   source_b64=base64.b64encode(entry["source"]).decode())
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "7860")), threaded=True)
