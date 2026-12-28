@@ -1,18 +1,22 @@
-"""خدمة تنفيذ السكربتات — تشتغل على Render (فيها إنترنت).
+"""خدمة تنفيذ المشاريع — تشتغل على Render (فيها إنترنت).
 
-البوت (@skdiruhbot) بيكلّمها بدل PythonAnywhere عشان أي ملف .py يرفعه عبدو
-يتنفّذ هنا: تثبيت المكتبات الناقصة تلقائيًا من الـimports، تشغيل، لوج حي، إيقاف، حذف.
+البوت (@skdiruhbot) بيكلّمها: أي مستخدم يرفع ملف .py، الخدمة تثبّت مكتباته،
+تشغّله، توقف، ترجّع اللوج وتحذف. كل مشروع مربوط بصاحبه (owner) عشان مفيش
+مستخدم يشوف أو يتحكم في مشروع حد تاني.
+
+وفيها لوحة استضافة بسيطة للأدمن على /panel/<key> بتعرض كل المشاريع وتشغيل/إيقاف.
 
 المتغيرات:
     EXEC_KEY    سر مشترك بين البوت والخدمة (إلزامي)
-    MAX_SCRIPTS عدد السكربتات المحفوظة (افتراضي 20)
-    LOG_LIMIT   أقصى حجم لوج لكل سكربت بالبايت (افتراضي 200000)
+    MAX_SCRIPTS عدد المشاريع المحفوظة (افتراضي 20)
+    LOG_LIMIT   أقصى حجم لوج لكل مشروع بالبايت (افتراضي 200000)
 """
 
 from __future__ import annotations
 
 import ast
 import base64
+import hashlib
 import os
 import re
 import signal
@@ -28,12 +32,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from flask import Flask, abort, jsonify, request
+from flask import Flask, Response, abort, jsonify, redirect, request
 
 EXEC_KEY = os.environ.get("EXEC_KEY", "").strip()
 MAX_SCRIPTS = int(os.environ.get("MAX_SCRIPTS", "20"))
+PER_USER = int(os.environ.get("PER_USER", "3"))
 LOG_LIMIT = int(os.environ.get("LOG_LIMIT", "200000"))
 WORK_ROOT = os.environ.get("WORK_ROOT", "/tmp/scripts")
+# مفتاح لوحة الاستضافة — مشتق من EXEC_KEY عشان منضيفش إعدادات جديدة على الاستضافة
+PANEL_KEY = hashlib.sha256(("panel:" + EXEC_KEY).encode()).hexdigest()[:32]
 
 # import name -> pip package (الشائع بس؛ الباقي بيجرب بنفس الاسم)
 PIP_ALIASES = {
@@ -103,15 +110,26 @@ def _restore() -> None:
     except Exception:  # noqa: BLE001
         items = []
     for item in items:
-        name = item.get("name") or "script.py"
-        if any(e["name"] == name for e in _scripts.values()):
+        stored = item.get("name") or "script.py"
+        owner, label = 0, ""
+        if "__" in stored:
+            head, _, rest = stored.partition("__")
+            if head.isdigit():
+                owner, stored = int(head), rest
+        if any(e["name"] == stored and e.get("owner") == owner for e in _scripts.values()):
             continue
         src = store.source(item.get("id", ""))
         if not src:
             continue
-        entry = {"id": _new_id(), "name": name, "source": src, "log": b"",
-                 "proc": None, "uploaded_at": _now(), "restored": True}
+        entry = {"id": _new_id(), "name": stored, "source": src, "log": b"",
+                 "proc": None, "uploaded_at": _now(), "restored": True,
+                 "owner": owner, "owner_label": label}
         _scripts[entry["id"]] = entry
+
+
+def _esc(text) -> str:
+    return (str(text or "").replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;"))
 
 
 def _now() -> float:
@@ -353,8 +371,16 @@ def _start(entry: dict) -> dict:
     script_path = os.path.join(wd, entry["name"])
     with open(script_path, "w", encoding="utf-8") as fh:
         fh.write(source)
-    env = dict(os.environ)
-    env.update({"PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1"})
+    # بيئة نضيفة: من غير أي أسرار الخدمة (EXEC_KEY/SITE_PASSWORD...) عشان
+    # مشروع مستخدم ميعرفش يتحكم في الخدمة أو في مشاريع غيره.
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": wd,
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "PYTHONUNBUFFERED": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "TZ": os.environ.get("TZ", "Africa/Cairo"),
+    }
     entry["log"] = b""
     entry["stopped_by_user"] = False
     entry["exit_code"] = None
@@ -428,11 +454,18 @@ def upsert():
         source = base64.b64decode(raw)
     except Exception:  # noqa: BLE001
         return jsonify(ok=False, error="الملف مش مقروء"), 400
+    owner = int(data.get("owner") or 0)
+    owner_label = str(data.get("owner_label") or "")[:120]
     with _lock:
-        existing = next((e for e in _scripts.values() if e["name"] == name), None)
+        existing = next((e for e in _scripts.values()
+                         if e["name"] == name and e.get("owner") == owner), None)
         if existing is None:
             if len(_scripts) >= MAX_SCRIPTS:
-                return jsonify(ok=False, error=f"وصلنا الحد ({MAX_SCRIPTS} سكربت). احذف واحد الأول."), 400
+                return jsonify(ok=False, error=f"وصلنا الحد ({MAX_SCRIPTS} مشروع). احذف واحد الأول."), 400
+            mine = sum(1 for e in _scripts.values() if e.get("owner") == owner)
+            if owner and mine >= PER_USER:
+                return jsonify(ok=False,
+                               error=f"وصلت الحد ({PER_USER} مشاريع). احذف مشروع قديم الأول."), 400
             existing = {"id": _new_id(), "name": name, "log": b"", "proc": None}
             _scripts[existing["id"]] = existing
         else:
@@ -441,6 +474,8 @@ def upsert():
         existing["uploaded_at"] = _now()
         existing["install_error"] = ""
         existing["log"] = b""
+        existing["owner"] = owner
+        existing["owner_label"] = owner_label
 
     # تثبيت المكتبات الناقصة وقت الرفع نفسه
     text = source.decode("utf-8", "replace")
@@ -460,7 +495,7 @@ def upsert():
     else:
         note = "كل المكتبات كانت موجودة"
     with suppress(Exception):
-        store.upload(existing["name"], source)
+        store.upload(f"{owner}__{existing['name']}", source)
     return jsonify(ok=True, script={"id": existing["id"], "name": existing["name"]},
                    installed=missing, note=note)
 
@@ -472,7 +507,10 @@ def list_scripts():
     out = []
     for e in sorted(_scripts.values(), key=lambda x: x.get("uploaded_at", 0), reverse=True):
         out.append({"id": e["id"], "name": e["name"], "state": _state(e),
-                    "exit_code": e.get("exit_code"), "started_at": e.get("started_at")})
+                    "exit_code": e.get("exit_code"), "started_at": e.get("started_at"),
+                    "uploaded_at": e.get("uploaded_at"),
+                    "owner": e.get("owner") or 0,
+                    "owner_label": e.get("owner_label") or ""})
     return jsonify(ok=True, scripts=out)
 
 
@@ -519,6 +557,98 @@ def source(script_id: str):
     entry = _entry(script_id)
     return jsonify(ok=True, name=entry["name"],
                    source_b64=base64.b64encode(entry["source"]).decode())
+
+
+# ------------------------------------------------------------------ panel ----
+PAGE = """<!doctype html><html dir="rtl" lang="ar"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>%(title)s</title>
+<style>
+body{font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;background:#0f172a;color:#e6edf7;margin:0;padding:18px}
+a{color:#7dd3fc}h1{font-size:20px;margin:0 0 14px}
+.card{background:#16233c;border:1px solid #24365a;border-radius:12px;padding:14px;margin-bottom:12px}
+.name{font-size:17px;font-weight:700;margin-bottom:6px}
+.meta{font-size:13px;color:#9db0cc;line-height:1.7}
+.state-run{color:#4ade80}.state-off{color:#f59e0b}.state-done{color:#94a3b8}
+.btn{display:inline-block;text-decoration:none;background:#2563eb;color:#fff;padding:8px 14px;border-radius:9px;font-size:14px;margin:4px 4px 0 0}
+.btn.stop{background:#b91c1c}.btn.ghost{background:#334155}
+pre{background:#0b1322;border:1px solid #24365a;border-radius:10px;padding:12px;overflow:auto;font-size:12px;line-height:1.5;max-height:420px;white-space:pre-wrap}
+.empty{color:#9db0cc}
+</style><body>%(body)s</body></html>"""
+
+
+def _panel_ok() -> bool:
+    return bool(PANEL_KEY) and request.args.get("k") == PANEL_KEY
+
+
+def _panel_deny():
+    return Response("مش مسموح", status=403, mimetype="text/plain")
+
+
+@app.get("/panel")
+def panel_home():
+    if not _panel_ok():
+        return _panel_deny()
+    _restore()
+    rows = []
+    for e in sorted(_scripts.values(), key=lambda x: x.get("uploaded_at", 0), reverse=True):
+        st = _state(e)
+        cls = "state-run" if st == "running" else ("state-done" if st == "finished" else "state-off")
+        label = {"running": "شغال", "stopped": "واقف", "finished": "خلص", "idle": "متوقف"}.get(st, st)
+        rows.append(
+            '<div class="card"><div class="name">%s</div>'
+            '<div class="meta">صاحبه: %s — آيدي: %s<br>الحالة: <b class="%s">%s</b></div>'
+            '<a class="btn" href="/panel/%s?k=%s">افتحه</a>'
+            '<a class="btn ghost" href="/panel/%s/run?k=%s">تشغيل</a>'
+            '<a class="btn stop" href="/panel/%s/stop?k=%s">إيقاف</a></div>'
+            % (_esc(e["name"]), _esc(e.get("owner_label") or "غير معروف"),
+               e.get("owner") or "?", cls, label,
+               e["id"], PANEL_KEY, e["id"], PANEL_KEY, e["id"], PANEL_KEY))
+    body = "<h1>لوحة الاستضافة — كل المشاريع (%d)</h1>" % len(_scripts)
+    body += "".join(rows) if rows else '<div class="card empty">مفيش مشاريع لسه.</div>'
+    return Response(PAGE % {"title": "لوحة الاستضافة", "body": body}, mimetype="text/html")
+
+
+@app.get("/panel/<script_id>")
+def panel_script(script_id: str):
+    if not _panel_ok():
+        return _panel_deny()
+    entry = _entry(script_id)
+    st = _state(entry)
+    label = {"running": "شغال", "stopped": "واقف", "finished": "خلص", "idle": "متوقف"}.get(st, st)
+    src = entry["source"].decode("utf-8", "replace")
+    log = entry.get("log", b"").decode("utf-8", "replace")[-8000:]
+    body = (
+        '<h1>%s</h1><div class="card"><div class="meta">صاحبه: %s — آيدي: %s<br>'
+        'الحالة: %s</div>'
+        '<a class="btn ghost" href="/panel/%s/run?k=%s">تشغيل</a>'
+        '<a class="btn stop" href="/panel/%s/stop?k=%s">إيقاف</a>'
+        '<a class="btn" href="/panel?k=%s">رجوع للكل</a></div>'
+        '<div class="card"><div class="name">الكود</div><pre>%s</pre></div>'
+        '<div class="card"><div class="name">آخر اللوج</div><pre>%s</pre></div>'
+        % (_esc(entry["name"]), _esc(entry.get("owner_label") or "غير معروف"),
+           entry.get("owner") or "?", label,
+           entry["id"], PANEL_KEY, entry["id"], PANEL_KEY, PANEL_KEY,
+           _esc(src), _esc(log or "(اللوج فاضي)")))
+    return Response(PAGE % {"title": entry["name"], "body": body}, mimetype="text/html")
+
+
+@app.route("/panel/<script_id>/<action>", methods=["GET", "POST"])
+def panel_action(script_id: str, action: str):
+    if not _panel_ok():
+        return _panel_deny()
+    entry = _entry(script_id)
+    if action == "run":
+        if _state(entry) != "running":
+            _start(entry)
+    elif action == "stop":
+        _stop(entry)
+    elif action == "delete":
+        _stop(entry)
+        with _lock:
+            _scripts.pop(script_id, None)
+        return redirect("/panel?k=%s" % PANEL_KEY)
+    return redirect("/panel/%s?k=%s" % (script_id, PANEL_KEY))
 
 
 if __name__ == "__main__":
