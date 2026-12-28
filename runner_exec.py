@@ -572,7 +572,7 @@ a{color:#7dd3fc}h1{font-size:20px;margin:0 0 14px}
 .state-run{color:#4ade80}.state-off{color:#f59e0b}.state-done{color:#94a3b8}
 .btn{display:inline-block;text-decoration:none;background:#2563eb;color:#fff;padding:8px 14px;border-radius:9px;font-size:14px;margin:4px 4px 0 0}
 .btn.stop{background:#b91c1c}.btn.ghost{background:#334155}
-pre{background:#0b1322;border:1px solid #24365a;border-radius:10px;padding:12px;overflow:auto;font-size:12px;line-height:1.5;max-height:420px;white-space:pre-wrap}
+pre{direction:ltr;text-align:left;unicode-bidi:plaintext;background:#0b1322;border:1px solid #24365a;border-radius:10px;padding:12px;overflow:auto;font-size:12px;line-height:1.5;max-height:420px;white-space:pre-wrap}
 .empty{color:#9db0cc}
 </style><body>%(body)s</body></html>"""
 
@@ -618,19 +618,41 @@ def panel_script(script_id: str):
     label = {"running": "شغال", "stopped": "واقف", "finished": "خلص", "idle": "متوقف"}.get(st, st)
     src = entry["source"].decode("utf-8", "replace")
     log = entry.get("log", b"").decode("utf-8", "replace")[-8000:]
+    started = entry.get("started_at")
+    if st == "running" and started:
+        secs = int(_now() - started)
+        uptime = "%dس %dد" % (secs // 3600, (secs % 3600) // 60)
+    else:
+        uptime = "—"
+    uploaded = entry.get("uploaded_at")
+    uploaded_txt = time.strftime("%Y-%m-%d %H:%M", time.localtime(uploaded)) if uploaded else "—"
     body = (
         '<h1>%s</h1><div class="card"><div class="meta">صاحبه: %s — آيدي: %s<br>'
-        'الحالة: %s</div>'
+        'الحالة: %s<br>مدة التشغيل: %s<br>آخر رفع: %s</div>'
         '<a class="btn ghost" href="/panel/%s/run?k=%s">تشغيل</a>'
         '<a class="btn stop" href="/panel/%s/stop?k=%s">إيقاف</a>'
         '<a class="btn" href="/panel?k=%s">رجوع للكل</a></div>'
         '<div class="card"><div class="name">الكود</div><pre>%s</pre></div>'
-        '<div class="card"><div class="name">آخر اللوج</div><pre>%s</pre></div>'
+        '<div class="card"><div class="name">اللوج (بيتحدث كل ١٥ ثانية)</div>'
+        '<pre id="logbox">%s</pre></div>'
+        '<script>async function tick(){try{const r=await fetch("/panel/%s/log?k=%s",{cache:"no-store"});'
+        'const t=await r.text();const b=document.getElementById("logbox");'
+        'if(t!==b.textContent){b.textContent=t||"(اللوج فاضي)";b.scrollTop=b.scrollHeight;}}catch(e){}}'
+        'setInterval(tick,15000);</script>'
         % (_esc(entry["name"]), _esc(entry.get("owner_label") or "غير معروف"),
-           entry.get("owner") or "?", label,
+           entry.get("owner") or "?", label, uptime, uploaded_txt,
            entry["id"], PANEL_KEY, entry["id"], PANEL_KEY, PANEL_KEY,
-           _esc(src), _esc(log or "(اللوج فاضي)")))
+           _esc(src), _esc(log or "(اللوج فاضي)"), entry["id"], PANEL_KEY))
     return Response(PAGE % {"title": entry["name"], "body": body}, mimetype="text/html")
+
+
+@app.get("/panel/<script_id>/log")
+def panel_log(script_id: str):
+    if not _panel_ok():
+        return _panel_deny()
+    entry = _entry(script_id)
+    text = entry.get("log", b"").decode("utf-8", "replace")[-8000:] or "(اللوج فاضي)"
+    return Response(text, mimetype="text/plain; charset=utf-8")
 
 
 @app.route("/panel/<script_id>/<action>", methods=["GET", "POST"])
@@ -651,5 +673,28 @@ def panel_action(script_id: str, action: str):
     return redirect("/panel/%s?k=%s" % (script_id, PANEL_KEY))
 
 
+class _Dispatch:
+    """يوزّع الطلبات بين تطبيق التنفيذ وتطبيق البوت في نفس العملية."""
+
+    def __init__(self, runner, bot) -> None:
+        self.runner = runner
+        self.bot = bot
+
+    def __call__(self, environ, start_response):
+        path = environ.get("PATH_INFO", "")
+        target = self.runner if path.startswith(("/panel", "/scripts")) else self.bot
+        return target(environ, start_response)
+
+
+def _combined():
+    import bot_service  # noqa: PLC0415
+    return _Dispatch(app, bot_service.app)
+
+
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "7860")), threaded=True)
+    port = int(os.environ.get("PORT", "7860"))
+    if os.environ.get("EMBED_BOT", "1") not in ("0", "false", "False"):
+        from werkzeug.serving import run_simple
+        run_simple("0.0.0.0", port, _combined(), threaded=True)
+    else:
+        app.run(host="0.0.0.0", port=port, threaded=True)
