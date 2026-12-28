@@ -87,6 +87,15 @@ if EMBED_RUNNER:
         PANEL_BASE = EXEC_URL
 
 
+def _set_description() -> None:
+    """سطر وصف البوت في تليجرام — بيوجّه للشروط من غير زرار زيادة."""
+    if not TOKEN:
+        return
+    res = tg("setMyDescription",
+             description="استضافة مشاريع بايثون. الشروط والأحكام: /terms")
+    print("setMyDescription:", res.get("ok"), res.get("description", ""), flush=True)
+
+
 # ------------------------------------------------------------------ telegram
 def tg(method: str, **payload) -> dict:
     url = f"{API_BASE}/bot{TOKEN}/{method}"
@@ -284,8 +293,10 @@ def on_message(msg: dict) -> None:
              "<b>أهلاً بيك في استضافة المشاريع 👋</b>\n"
              "ابعت ملف مشروعك (<code>.py</code>) وأنا أرفعه وأشغّله على طول.",
              [[{"text": "📤 ارفع مشروع", "callback_data": "upload"},
-               {"text": "📂 مشاريعي", "callback_data": "list"}],
-              [{"text": "📄 الشروط", "callback_data": "terms"}]])
+               {"text": "📂 مشاريعي", "callback_data": "list"}]])
+        return
+    if text.startswith("/terms"):
+        send(chat_id, TERMS_TEXT)
         return
     if text.startswith("/list"):
         body, kb = scripts_text(uid, user)
@@ -434,6 +445,13 @@ def on_callback(cb: dict) -> None:
         return
 
     answer(cb_id, "مش معروف")
+
+
+if os.environ.get("SET_DESCRIPTION", "1") not in ("0", "false", "False"):
+    try:
+        _set_description()
+    except Exception as _exc:  # noqa: BLE001
+        print("setMyDescription failed:", _exc, flush=True)
 
 
 # ------------------------------------------------------------------ routes
