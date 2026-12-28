@@ -39,6 +39,12 @@ LOG_CHUNK = 3000
 PANEL_KEY = hashlib.sha256(("panel:" + EXEC_KEY).encode()).hexdigest()[:32]
 
 TERMS = "«المشاريع بتتخزن على سيرفرات الخدمة وممكن تتم مراجعتها قبل أو بعد التشغيل»"
+TERMS_TEXT = (
+    "<b>الشروط</b>\n"
+    "• المشاريع بتتخزن على سيرفرات الخدمة.\n"
+    "• ممكن تتم مراجعتها قبل أو بعد التشغيل.\n"
+    "• باستخدامك البوت، أنت موافق على الشروط دي."
+)
 
 app = Flask(__name__)
 
@@ -275,12 +281,11 @@ def on_message(msg: dict) -> None:
     text = (msg.get("text") or "").strip()
     if text in ("/start", "/help", "/menu"):
         send(chat_id,
-             "<b>أهلاً بيك في استضافة المشاريع 👋</b>\n\n"
-             "ابعت ملف مشروعك (<code>.py</code>) وأنا أرفعه وأشغّله على طول، "
-             "وتقدر توقفه وتشغّله تاني في أي وقت من هنا.\n\n"
-             f"{TERMS}",
+             "<b>أهلاً بيك في استضافة المشاريع 👋</b>\n"
+             "ابعت ملف مشروعك (<code>.py</code>) وأنا أرفعه وأشغّله على طول.",
              [[{"text": "📤 ارفع مشروع", "callback_data": "upload"},
-               {"text": "📂 مشاريعي", "callback_data": "list"}]])
+               {"text": "📂 مشاريعي", "callback_data": "list"}],
+              [{"text": "📄 الشروط", "callback_data": "terms"}]])
         return
     if text.startswith("/list"):
         body, kb = scripts_text(uid, user)
@@ -364,6 +369,11 @@ def on_callback(cb: dict) -> None:
     if action == "upload":
         answer(cb_id)
         send(chat_id, "ابعت ملف المشروع (<code>.py</code>) في الشات وأنا أرفعه وأشغّله.")
+        return
+
+    if action == "terms":
+        answer(cb_id)
+        send(chat_id, TERMS_TEXT)
         return
 
     if action == "list":
