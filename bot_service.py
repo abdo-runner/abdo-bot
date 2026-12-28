@@ -42,6 +42,44 @@ TERMS = "«المشاريع بتتخزن على سيرفرات الخدمة وم
 
 app = Flask(__name__)
 
+# ------------------------------------------------------- خدمة واحدة: بوت + تنفيذ
+# لو EMBED_RUNNER=1 بنشيل خدمة التنفيذ جوه نفس الخدمة ونفس العملية:
+# /scripts و /panel بيروحوا لـ runner_exec، وأي مسار تاني للبوت.
+EMBED_RUNNER = os.environ.get("EMBED_RUNNER", "1") not in ("0", "false", "False")
+PANEL_BASE = EXEC_URL
+
+
+def _public_url() -> str:
+    host = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip()
+    if host:
+        return "https://" + host
+    return os.environ.get("PUBLIC_URL", "").rstrip("/") or EXEC_URL
+
+
+class _Dispatch:
+    def __init__(self, bot, runner) -> None:
+        self.bot = bot
+        self.runner = runner
+
+    def __call__(self, environ, start_response):
+        path = environ.get("PATH_INFO", "")
+        target = self.runner if path.startswith(("/panel", "/scripts")) else self.bot
+        return target(environ, start_response)
+
+
+if EMBED_RUNNER:
+    try:
+        _port = os.environ.get("PORT", "7860")
+        PANEL_BASE = _public_url()
+        os.environ["BOT_URL"] = "http://127.0.0.1:" + _port
+        import runner_exec as _runner  # noqa: E402
+        app.wsgi_app = _Dispatch(app.wsgi_app, _runner.app)
+        EXEC_URL = "http://127.0.0.1:" + _port
+        print("embedded runner: on, panel base:", PANEL_BASE, flush=True)
+    except Exception as _exc:  # noqa: BLE001
+        print("embedded runner failed, keeping external exec:", _exc, flush=True)
+        PANEL_BASE = EXEC_URL
+
 
 # ------------------------------------------------------------------ telegram
 def tg(method: str, **payload) -> dict:
@@ -145,7 +183,7 @@ STATE_LABEL = {"running": "🟢 شغال", "stopped": "⏹️ واقف", "finish
 
 
 def panel_link(sid: str) -> str:
-    return f"{EXEC_URL}/panel/{sid}?k={PANEL_KEY}"
+    return f"{PANEL_BASE}/panel/{sid}?k={PANEL_KEY}"
 
 
 def who(uid: int, user: dict) -> str:
@@ -256,7 +294,7 @@ def on_message(msg: dict) -> None:
             send(chat_id, "استخدم /log &lt;id&gt; أو زر «📜 اللوج» من مشاريعي.")
         return
     if text.startswith("/panel") and uid == OWNER_ID:
-        send(chat_id, f'<a href="{EXEC_URL}/panel?k={PANEL_KEY}">لوحة الاستضافة</a>')
+        send(chat_id, f'<a href="{PANEL_BASE}/panel?k={PANEL_KEY}">لوحة الاستضافة</a>')
         return
     send(chat_id, "ابعتلي ملف مشروعك (<code>.py</code>) وأنا أشغّله.\n"
                   "أو اكتب /start للقائمة.")
