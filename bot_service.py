@@ -38,7 +38,7 @@ API_BASE = os.environ.get("TELEGRAM_API_BASE", "https://api.telegram.org").rstri
 LOG_CHUNK = 3000
 PANEL_KEY = hashlib.sha256(("panel:" + EXEC_KEY).encode()).hexdigest()[:32]
 
-TERMS = "«المشاريع بتتخزن على سيرفرات الخدمة وبتتراجع قبل التشغيل»"
+TERMS = "«المشاريع بتتخزن على سيرفرات الخدمة وممكن تتم مراجعتها قبل أو بعد التشغيل»"
 
 app = Flask(__name__)
 
